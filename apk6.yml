@@ -1,0 +1,1025 @@
+name: Build APK v6
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create Android project files
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'__END_OF_FILE__'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.fbwrapper"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.fbwrapper"
+                  minSdk = 21
+                  targetSdk = 34
+                  versionCode = 5
+                  versionName = "1.4"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+          }
+          __END_OF_FILE__
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
+              <uses-feature
+                  android:name="android.hardware.camera"
+                  android:required="false" />
+              <uses-feature
+                  android:name="android.hardware.microphone"
+                  android:required="false" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.FbWrapper"
+                  android:usesCleartextTraffic="false">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".BubbleService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Keeps the chat session alive to show unread counts, notifications and a floating chat bubble" />
+                  </service>
+              </application>
+          </manifest>
+          __END_OF_FILE__
+          mkdir -p app/src/main/java/com/example/fbwrapper
+          cat > app/src/main/java/com/example/fbwrapper/BubbleService.kt <<'__END_OF_FILE__'
+          package com.example.fbwrapper
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Build
+          import android.os.IBinder
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.FrameLayout
+          import android.widget.ImageView
+          import android.widget.TextView
+          import androidx.core.app.NotificationCompat
+          import androidx.core.app.NotificationManagerCompat
+
+          class BubbleService : Service() {
+
+              companion object {
+                  const val ACTION_STOP = "com.example.fbwrapper.STOP"
+                  private const val CH_SERVICE = "svc"
+                  private const val CH_MSG = "msg"
+                  private const val CH_ALERT = "alert"
+                  private const val ID_SERVICE = 1
+                  private const val ID_MSG = 2
+                  private const val ID_ALERT = 3
+              }
+
+              private var wm: WindowManager? = null
+              private var bubbleView: FrameLayout? = null
+              private var badge: TextView? = null
+              private lateinit var lp: WindowManager.LayoutParams
+
+              private var lastMsg = 0
+              private var lastAlert = 0
+
+              private var startX = 0
+              private var startY = 0
+              private var touchX = 0f
+              private var touchY = 0f
+              private var moved = false
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  createChannels()
+                  val n = buildServiceNotification()
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(ID_SERVICE, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  } else {
+                      startForeground(ID_SERVICE, n)
+                  }
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  lastMsg = ChatBridge.msgCount
+                  lastAlert = ChatBridge.notifCount
+                  ChatBridge.onChange = { refresh() }
+                  refresh()
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelf()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              override fun onDestroy() {
+                  ChatBridge.onChange = null
+                  removeBubble()
+                  super.onDestroy()
+              }
+
+              // ---------- Thông báo ----------
+
+              private fun createChannels() {
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      nm.createNotificationChannel(
+                          NotificationChannel(CH_SERVICE, "Chạy nền", NotificationManager.IMPORTANCE_LOW)
+                      )
+                      nm.createNotificationChannel(
+                          NotificationChannel(CH_MSG, "Tin nhắn", NotificationManager.IMPORTANCE_HIGH)
+                      )
+                      nm.createNotificationChannel(
+                          NotificationChannel(CH_ALERT, "Thông báo", NotificationManager.IMPORTANCE_DEFAULT)
+                      )
+                  }
+              }
+
+              private fun openAppIntent(tab: String, requestCode: Int): PendingIntent {
+                  val i = Intent(this, MainActivity::class.java).apply {
+                      flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                      putExtra("tab", tab)
+                  }
+                  return PendingIntent.getActivity(
+                      this, requestCode, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+              }
+
+              private fun buildServiceNotification(): Notification {
+                  val stopIntent = Intent(this, BubbleService::class.java).setAction(ACTION_STOP)
+                  val stopPi = PendingIntent.getService(this, 0, stopIntent, PendingIntent.FLAG_IMMUTABLE)
+                  return NotificationCompat.Builder(this, CH_SERVICE)
+                      .setSmallIcon(R.drawable.ic_stat)
+                      .setContentTitle("FB Web đang chạy nền")
+                      .setContentText("Chạm để mở. Bấm Tắt để dừng bong bóng và thông báo.")
+                      .setContentIntent(openAppIntent("facebook", 10))
+                      .addAction(0, "Tắt", stopPi)
+                      .setOngoing(true)
+                      .setPriority(NotificationCompat.PRIORITY_MIN)
+                      .build()
+              }
+
+              private fun notifyUser(id: Int, channel: String, title: String, text: String, tab: String) {
+                  val n = NotificationCompat.Builder(this, channel)
+                      .setSmallIcon(R.drawable.ic_stat)
+                      .setContentTitle(title)
+                      .setContentText(text)
+                      .setAutoCancel(true)
+                      .setPriority(NotificationCompat.PRIORITY_HIGH)
+                      .setContentIntent(openAppIntent(tab, id))
+                      .build()
+                  NotificationManagerCompat.from(this).notify(id, n)
+              }
+
+              private fun refresh() {
+                  val nm = NotificationManagerCompat.from(this)
+                  if (ChatBridge.appVisible) {
+                      // Đang mở app thì không cần thông báo
+                      nm.cancel(ID_MSG)
+                      nm.cancel(ID_ALERT)
+                  } else {
+                      if (ChatBridge.msgCount > lastMsg) {
+                          notifyUser(ID_MSG, CH_MSG, "Messenger", "Bạn có ${ChatBridge.msgCount} tin nhắn chưa đọc", "messenger")
+                      }
+                      if (ChatBridge.notifCount > lastAlert) {
+                          notifyUser(ID_ALERT, CH_ALERT, "Facebook", "Bạn có ${ChatBridge.notifCount} thông báo mới", "facebook")
+                      }
+                  }
+                  lastMsg = ChatBridge.msgCount
+                  lastAlert = ChatBridge.notifCount
+                  updateBubble(ChatBridge.msgCount + ChatBridge.notifCount)
+              }
+
+              // ---------- Bong bóng nổi ----------
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun canDraw(): Boolean = Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(this)
+
+              private fun updateBubble(total: Int) {
+                  if (ChatBridge.appVisible || !canDraw()) {
+                      removeBubble()
+                      return
+                  }
+                  if (bubbleView == null) createBubble()
+                  badge?.let {
+                      if (total > 0) {
+                          it.text = if (total > 99) "99+" else total.toString()
+                          it.visibility = View.VISIBLE
+                      } else {
+                          it.visibility = View.GONE
+                      }
+                  }
+              }
+
+              private val dragListener = View.OnTouchListener { v, e ->
+                  when (e.action) {
+                      MotionEvent.ACTION_DOWN -> {
+                          startX = lp.x
+                          startY = lp.y
+                          touchX = e.rawX
+                          touchY = e.rawY
+                          moved = false
+                          true
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          val dx = (e.rawX - touchX).toInt()
+                          val dy = (e.rawY - touchY).toInt()
+                          if (Math.abs(dx) > 10 || Math.abs(dy) > 10) moved = true
+                          lp.x = startX + dx
+                          lp.y = startY + dy
+                          try {
+                              wm?.updateViewLayout(v, lp)
+                          } catch (ex: Exception) {
+                              // bỏ qua
+                          }
+                          true
+                      }
+                      MotionEvent.ACTION_UP -> {
+                          if (!moved) openApp()
+                          true
+                      }
+                      else -> false
+                  }
+              }
+
+              private fun createBubble() {
+                  val size = dp(60)
+                  val root = FrameLayout(this)
+
+                  val icon = ImageView(this)
+                  icon.setImageResource(R.drawable.ic_launcher)
+                  root.addView(icon, FrameLayout.LayoutParams(size, size))
+
+                  val b = TextView(this)
+                  b.setTextColor(Color.WHITE)
+                  b.textSize = 11f
+                  b.gravity = Gravity.CENTER
+                  val bg = GradientDrawable()
+                  bg.shape = GradientDrawable.OVAL
+                  bg.setColor(Color.parseColor("#E41E3F"))
+                  b.background = bg
+                  b.visibility = View.GONE
+                  root.addView(b, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.TOP or Gravity.END))
+
+                  val type = if (Build.VERSION.SDK_INT >= 26) {
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                  } else {
+                      WindowManager.LayoutParams.TYPE_PHONE
+                  }
+                  lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      type,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.x = dp(8)
+                  lp.y = dp(200)
+
+                  root.setOnTouchListener(dragListener)
+                  try {
+                      wm?.addView(root, lp)
+                      bubbleView = root
+                      badge = b
+                  } catch (ex: Exception) {
+                      // Chưa được cấp quyền hiển thị trên ứng dụng khác
+                  }
+              }
+
+              private fun removeBubble() {
+                  val v = bubbleView
+                  if (v != null) {
+                      try {
+                          wm?.removeView(v)
+                      } catch (ex: Exception) {
+                          // bỏ qua
+                      }
+                  }
+                  bubbleView = null
+                  badge = null
+              }
+
+              private fun openApp() {
+                  val i = Intent(this, MainActivity::class.java)
+                  i.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                  i.putExtra("tab", "messenger")
+                  startActivity(i)
+              }
+          }
+          __END_OF_FILE__
+          mkdir -p app/src/main/java/com/example/fbwrapper
+          cat > app/src/main/java/com/example/fbwrapper/ChatBridge.kt <<'__END_OF_FILE__'
+          package com.example.fbwrapper
+
+          // Cầu nối giữa MainActivity (đọc số trên tiêu đề trang) và BubbleService (bong bóng + thông báo)
+          object ChatBridge {
+              var msgCount = 0
+              var notifCount = 0
+              var appVisible = false
+              var onChange: (() -> Unit)? = null
+          }
+          __END_OF_FILE__
+          mkdir -p app/src/main/java/com/example/fbwrapper
+          cat > app/src/main/java/com/example/fbwrapper/MainActivity.kt <<'__END_OF_FILE__'
+          package com.example.fbwrapper
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.content.ActivityNotFoundException
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.View
+          import android.webkit.CookieManager
+          import android.webkit.PermissionRequest
+          import android.webkit.ValueCallback
+          import android.webkit.WebChromeClient
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.ProgressBar
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.OnBackPressedCallback
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AlertDialog
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+
+          class MainActivity : AppCompatActivity() {
+
+              companion object {
+                  private const val FB_HOME = "https://m.facebook.com/"
+                  // Tin nhắn trên web nằm ở facebook.com/messages (messenger.com đã đóng)
+                  private const val MSG_HOME = "https://www.facebook.com/messages/"
+                  private val INTERNAL_DOMAINS = listOf("facebook.com", "fb.com", "fbcdn.net", "messenger.com")
+                  private val ACTIVE_COLOR = Color.parseColor("#1877F2")
+                  private val INACTIVE_COLOR = Color.parseColor("#65676B")
+
+                  // Ẩn thanh "Mở ứng dụng" / "Open app" cố định ở đầu hoặc cuối màn hình
+                  private val HIDE_APP_BANNER_JS = """
+                      (function () {
+                        if (window.__hideOpenApp) return;
+                        window.__hideOpenApp = true;
+                        var re = /^(mở ứng dụng|mở app|dùng ứng dụng|sử dụng ứng dụng|open app|use app|get app)$/i;
+                        var timer = null;
+                        function sweep() {
+                          timer = null;
+                          if (!document.body) return;
+                          var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
+                          var n;
+                          while ((n = w.nextNode())) {
+                            var t = n.nodeValue ? n.nodeValue.trim() : '';
+                            if (!t || t.length > 25 || !re.test(t)) continue;
+                            var el = n.parentElement;
+                            for (var i = 0; el && i < 15; i++, el = el.parentElement) {
+                              var pos = getComputedStyle(el).position;
+                              if (pos === 'fixed' || pos === 'sticky') {
+                                var r = el.getBoundingClientRect();
+                                var atBottom = r.bottom >= window.innerHeight - 4;
+                                var atTop = r.top <= 4;
+                                if (r.height < 220 && (atBottom || atTop)) {
+                                  el.style.setProperty('display', 'none', 'important');
+                                  break;
+                                }
+                              }
+                            }
+                          }
+                        }
+                        function schedule() { if (!timer) timer = setTimeout(sweep, 200); }
+                        new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+                        sweep();
+                      })();
+                  """.trimIndent()
+
+                  // Trang Messenger (bản máy tính) vừa khít chiều rộng màn hình điện thoại
+                  private val FIT_VIEWPORT_JS = """
+                      (function () {
+                        var m = document.querySelector('meta[name=viewport]');
+                        if (!m) {
+                          m = document.createElement('meta');
+                          m.name = 'viewport';
+                          document.head.appendChild(m);
+                        }
+                        m.setAttribute('content', 'width=device-width, initial-scale=1');
+                      })();
+                  """.trimIndent()
+              }
+
+              private lateinit var webFb: WebView
+              private lateinit var webMsg: WebView
+              private lateinit var progress: ProgressBar
+              private lateinit var tabFb: TextView
+              private lateinit var tabMsg: TextView
+
+              private var onMessenger = false
+              private var msgLoaded = false
+              private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+              // Dùng khi đăng ảnh/video: mở trình chọn file của hệ thống
+              private val fileChooser =
+                  registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+                      val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+                      filePathCallback?.onReceiveValue(uris)
+                      filePathCallback = null
+                  }
+
+              // Xin quyền thông báo, camera, micro một lượt; xong thì hỏi tiếp quyền bong bóng
+              private val startupPermissions =
+                  registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+                      askOverlayIfNeeded()
+                  }
+
+              // Quyền camera/micro do trang web (cuộc gọi Messenger) yêu cầu
+              private var pendingPermRequest: PermissionRequest? = null
+              private val mediaPermissions =
+                  registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+                      val req = pendingPermRequest
+                      pendingPermRequest = null
+                      if (req != null) grantAllowed(req)
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  webFb = findViewById(R.id.webFb)
+                  webMsg = findViewById(R.id.webMsg)
+                  progress = findViewById(R.id.progress)
+                  tabFb = findViewById(R.id.tabFb)
+                  tabMsg = findViewById(R.id.tabMsg)
+
+                  CookieManager.getInstance().apply {
+                      setAcceptCookie(true)
+                      setAcceptThirdPartyCookies(webFb, true)
+                      setAcceptThirdPartyCookies(webMsg, true)
+                  }
+
+                  setupWebView(webFb, desktop = false)
+                  setupWebView(webMsg, desktop = true)
+
+                  tabFb.setOnClickListener { showTab(false) }
+                  tabMsg.setOnClickListener { showTab(true) }
+                  // Nhấn giữ nút Messenger để bật lại bong bóng chat
+                  tabMsg.setOnLongClickListener {
+                      askOverlayIfNeeded(force = true)
+                      true
+                  }
+
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                      override fun handleOnBackPressed() {
+                          val current = if (onMessenger) webMsg else webFb
+                          when {
+                              current.canGoBack() -> current.goBack()
+                              onMessenger -> showTab(false)
+                              // Ẩn app xuống nền thay vì thoát để vẫn nhận được số tin nhắn mới
+                              else -> moveTaskToBack(true)
+                          }
+                      }
+                  })
+
+                  val savedFb = savedInstanceState?.getBundle("fb")
+                  if (savedFb != null) {
+                      webFb.restoreState(savedFb)
+                  } else {
+                      webFb.loadUrl(FB_HOME)
+                  }
+
+                  // Messenger được tải sẵn để luôn kết nối và đếm được tin nhắn mới
+                  val savedMsg = savedInstanceState?.getBundle("msg")
+                  if (savedMsg != null) {
+                      webMsg.restoreState(savedMsg)
+                  } else {
+                      webMsg.loadUrl(MSG_HOME)
+                  }
+                  msgLoaded = true
+
+                  showTab(savedInstanceState?.getBoolean("onMessenger", false) ?: false)
+                  handleTabExtra(intent)
+
+                  if (savedInstanceState == null) setupBackgroundFeatures()
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  setIntent(intent)
+                  handleTabExtra(intent)
+              }
+
+              private fun handleTabExtra(i: Intent?) {
+                  when (i?.getStringExtra("tab")) {
+                      "messenger" -> showTab(true)
+                      "facebook" -> showTab(false)
+                  }
+              }
+
+              // ---------- Thông báo + bong bóng ----------
+
+              private fun setupBackgroundFeatures() {
+                  val wanted = ArrayList<String>()
+                  if (Build.VERSION.SDK_INT >= 33) wanted.add(Manifest.permission.POST_NOTIFICATIONS)
+                  wanted.add(Manifest.permission.CAMERA)
+                  wanted.add(Manifest.permission.RECORD_AUDIO)
+                  val missing = wanted.filter { !isGranted(it) }
+                  if (missing.isEmpty()) {
+                      askOverlayIfNeeded()
+                  } else {
+                      startupPermissions.launch(missing.toTypedArray())
+                  }
+              }
+
+              private fun isGranted(permission: String): Boolean =
+                  ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+              private fun androidPermissionFor(resource: String): String? = when (resource) {
+                  PermissionRequest.RESOURCE_VIDEO_CAPTURE -> Manifest.permission.CAMERA
+                  PermissionRequest.RESOURCE_AUDIO_CAPTURE -> Manifest.permission.RECORD_AUDIO
+                  else -> null
+              }
+
+              // Chỉ cấp cho trang web những quyền mà Android đã cấp cho app
+              private fun grantAllowed(request: PermissionRequest) {
+                  val ok = request.resources.filter { r ->
+                      val p = androidPermissionFor(r)
+                      p != null && isGranted(p)
+                  }.toTypedArray()
+                  if (ok.isEmpty()) request.deny() else request.grant(ok)
+              }
+
+              private fun askOverlayIfNeeded(force: Boolean = false) {
+                  if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+                      val prefs = getSharedPreferences("fbweb", MODE_PRIVATE)
+                      if (!force && prefs.getBoolean("asked_overlay", false)) return
+                      prefs.edit().putBoolean("asked_overlay", true).apply()
+                      AlertDialog.Builder(this)
+                          .setTitle("Bật bong bóng chat")
+                          .setMessage("Để hiện bong bóng nổi khi bạn thoát ra ngoài, hãy cho phép \"Hiển thị trên các ứng dụng khác\" cho FB Web.")
+                          .setPositiveButton("Mở cài đặt") { _, _ ->
+                              startActivity(
+                                  Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                              )
+                          }
+                          .setNegativeButton("Để sau", null)
+                          .show()
+                  } else if (force) {
+                      Toast.makeText(this, "Bong bóng chat đã được bật", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              override fun onStart() {
+                  super.onStart()
+                  ChatBridge.appVisible = true
+                  ContextCompat.startForegroundService(this, Intent(this, BubbleService::class.java))
+                  ChatBridge.onChange?.invoke()
+              }
+
+              override fun onStop() {
+                  ChatBridge.appVisible = false
+                  ChatBridge.onChange?.invoke()
+                  super.onStop()
+              }
+
+              // ---------- WebView ----------
+
+              @SuppressLint("SetJavaScriptEnabled")
+              private fun setupWebView(wv: WebView, desktop: Boolean) {
+                  wv.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      loadWithOverviewMode = true
+                      useWideViewPort = true
+                      mediaPlaybackRequiresUserGesture = false
+                      allowFileAccess = false
+                      if (desktop) {
+                          // Giống chế độ "Trang web cho máy tính" của Chrome, vì Facebook không cho nhắn tin trên bản di động
+                          val ver = Regex("Chrome/([\\d.]+)").find(userAgentString)?.groupValues?.get(1) ?: "140.0.0.0"
+                          userAgentString =
+                              "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$ver Safari/537.36"
+                          setSupportZoom(true)
+                          builtInZoomControls = true
+                          displayZoomControls = false
+                      }
+                  }
+
+                  wv.webViewClient = object : WebViewClient() {
+                      override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                          val uri = request.url
+                          val scheme = uri.scheme ?: return false
+
+                          if (scheme == "http" || scheme == "https") {
+                              // Bấm vào Messenger trong tab Facebook -> chuyển sang tab Messenger
+                              if (!desktop && isMessengerUri(uri)) {
+                                  openMessenger(uri)
+                                  return true
+                              }
+                              if (isInternal(uri.host)) return false
+                              openExternal(uri)
+                              return true
+                          }
+                          // Chặn các link mở app Facebook/Messenger (fb://, intent://...) để ở lại trong WebView
+                          if (scheme == "intent" || scheme == "fb" || scheme.startsWith("fb-")) return true
+
+                          openExternal(uri)
+                          return true
+                      }
+
+                      // Facebook chuyển trang kiểu SPA (không tải lại trang), bắt ở đây
+                      override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+                          if (!desktop && url != null) {
+                              val uri = Uri.parse(url)
+                              if (isMessengerUri(uri)) {
+                                  openMessenger(uri)
+                                  view.post { if (view.canGoBack()) view.goBack() }
+                              }
+                          }
+                      }
+
+                      override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                          if (view.visibility == View.VISIBLE) progress.visibility = View.VISIBLE
+                      }
+
+                      override fun onPageFinished(view: WebView, url: String?) {
+                          progress.visibility = View.GONE
+                          CookieManager.getInstance().flush() // lưu cookie để lần sau không phải đăng nhập lại
+                          if (desktop) {
+                              view.evaluateJavascript(FIT_VIEWPORT_JS, null)
+                          } else {
+                              view.evaluateJavascript(HIDE_APP_BANNER_JS, null)
+                          }
+                      }
+                  }
+
+                  wv.webChromeClient = object : WebChromeClient() {
+                      override fun onProgressChanged(view: WebView, newProgress: Int) {
+                          if (view.visibility == View.VISIBLE) progress.progress = newProgress
+                      }
+
+                      // Facebook hiện số chưa đọc ở đầu tiêu đề trang, ví dụ "(2) Messenger".
+                      // Chỉ đọc con số này, không đọc nội dung tin nhắn.
+                      override fun onReceivedTitle(view: WebView, title: String?) {
+                          val n = Regex("^\\s*\\((\\d+)\\+?\\)").find(title ?: "")
+                              ?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                          if (desktop) ChatBridge.msgCount = n else ChatBridge.notifCount = n
+                          ChatBridge.onChange?.invoke()
+                      }
+
+                      // Cuộc gọi thoại/video của Messenger cần camera và micro
+                      override fun onPermissionRequest(request: PermissionRequest) {
+                          val host = request.origin.host
+                          if (!isInternal(host)) {
+                              request.deny()
+                              return
+                          }
+                          val needed = request.resources
+                              .mapNotNull { androidPermissionFor(it) }
+                              .filter { !isGranted(it) }
+                              .distinct()
+                          if (needed.isEmpty()) {
+                              grantAllowed(request)
+                          } else {
+                              pendingPermRequest?.deny()
+                              pendingPermRequest = request
+                              mediaPermissions.launch(needed.toTypedArray())
+                          }
+                      }
+
+                      override fun onShowFileChooser(
+                          view: WebView,
+                          callback: ValueCallback<Array<Uri>>,
+                          params: FileChooserParams
+                      ): Boolean {
+                          filePathCallback?.onReceiveValue(null)
+                          filePathCallback = callback
+                          return try {
+                              fileChooser.launch(params.createIntent())
+                              true
+                          } catch (e: ActivityNotFoundException) {
+                              filePathCallback = null
+                              false
+                          }
+                      }
+                  }
+              }
+
+              private fun showTab(messenger: Boolean) {
+                  onMessenger = messenger
+                  webFb.visibility = if (messenger) View.GONE else View.VISIBLE
+                  webMsg.visibility = if (messenger) View.VISIBLE else View.GONE
+                  tabFb.setTextColor(if (messenger) INACTIVE_COLOR else ACTIVE_COLOR)
+                  tabMsg.setTextColor(if (messenger) ACTIVE_COLOR else INACTIVE_COLOR)
+                  progress.visibility = View.GONE
+              }
+
+              private fun isMessengerUri(uri: Uri): Boolean {
+                  val host = uri.host ?: return false
+                  val path = uri.path ?: ""
+                  if (host == "messenger.com" || host.endsWith(".messenger.com")) return true
+                  if (!(host == "facebook.com" || host.endsWith(".facebook.com"))) return false
+                  return path == "/messages" || path.startsWith("/messages/") || path.startsWith("/messenger")
+              }
+
+              private fun openMessenger(from: Uri) {
+                  val host = from.host ?: ""
+                  val target = if (host.endsWith("messenger.com")) {
+                      val p = from.path ?: ""
+                      if (p.startsWith("/t/")) "https://www.facebook.com/messages$p" else MSG_HOME
+                  } else {
+                      from.buildUpon().scheme("https").authority("www.facebook.com").build().toString()
+                  }
+                  val isRoot = target.trimEnd('/') == MSG_HOME.trimEnd('/')
+                  showTab(true)
+                  if (!msgLoaded || !isRoot) {
+                      msgLoaded = true
+                      webMsg.loadUrl(target)
+                  }
+              }
+
+              private fun isInternal(host: String?): Boolean {
+                  if (host == null) return false
+                  return INTERNAL_DOMAINS.any { host == it || host.endsWith(".$it") }
+              }
+
+              private fun openExternal(uri: Uri) {
+                  try {
+                      startActivity(Intent(Intent.ACTION_VIEW, uri))
+                  } catch (e: ActivityNotFoundException) {
+                      // Không có app nào xử lý được link này, bỏ qua
+                  }
+              }
+
+              override fun onSaveInstanceState(outState: Bundle) {
+                  super.onSaveInstanceState(outState)
+                  val b1 = Bundle()
+                  webFb.saveState(b1)
+                  outState.putBundle("fb", b1)
+                  val b2 = Bundle()
+                  webMsg.saveState(b2)
+                  outState.putBundle("msg", b2)
+                  outState.putBoolean("onMessenger", onMessenger)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  webFb.onResume()
+                  webMsg.onResume()
+              }
+
+              override fun onPause() {
+                  // Không gọi WebView.onPause() để trang vẫn nhận tin nhắn khi app chạy nền
+                  CookieManager.getInstance().flush()
+                  super.onPause()
+              }
+
+              override fun onDestroy() {
+                  ChatBridge.msgCount = 0
+                  ChatBridge.notifCount = 0
+                  ChatBridge.appVisible = false
+                  ChatBridge.onChange?.invoke()
+                  webFb.destroy()
+                  webMsg.destroy()
+                  super.onDestroy()
+              }
+          }
+          __END_OF_FILE__
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_launcher.xml <<'__END_OF_FILE__'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#1877F2"
+                  android:pathData="M54,54m-54,0a54,54 0 1,1 108,0a54,54 0 1,1 -108,0" />
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M30,36h48a8,8 0 0 1 8,8v22a8,8 0 0 1 -8,8h-30l-12,10v-10h-6a8,8 0 0 1 -8,-8v-22a8,8 0 0 1 8,-8z" />
+          </vector>
+          __END_OF_FILE__
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_stat.xml <<'__END_OF_FILE__'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFFFFFFF"
+                  android:pathData="M4,4h16a2,2 0 0 1 2,2v10a2,2 0 0 1 -2,2H9l-5,4v-4a2,2 0 0 1 -2,-2V6a2,2 0 0 1 2,-2z" />
+          </vector>
+          __END_OF_FILE__
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/activity_main.xml <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical">
+
+              <FrameLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1">
+
+                  <WebView
+                      android:id="@+id/webFb"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent" />
+
+                  <WebView
+                      android:id="@+id/webMsg"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent"
+                      android:visibility="gone" />
+
+                  <ProgressBar
+                      android:id="@+id/progress"
+                      style="?android:attr/progressBarStyleHorizontal"
+                      android:layout_width="match_parent"
+                      android:layout_height="3dp"
+                      android:max="100"
+                      android:visibility="gone" />
+              </FrameLayout>
+
+              <View
+                  android:layout_width="match_parent"
+                  android:layout_height="1dp"
+                  android:background="#DADDE1" />
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="48dp"
+                  android:background="#FFFFFF"
+                  android:orientation="horizontal">
+
+                  <TextView
+                      android:id="@+id/tabFb"
+                      android:layout_width="0dp"
+                      android:layout_height="match_parent"
+                      android:layout_weight="1"
+                      android:background="?android:attr/selectableItemBackground"
+                      android:clickable="true"
+                      android:focusable="true"
+                      android:gravity="center"
+                      android:text="Facebook"
+                      android:textSize="15sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:id="@+id/tabMsg"
+                      android:layout_width="0dp"
+                      android:layout_height="match_parent"
+                      android:layout_weight="1"
+                      android:background="?android:attr/selectableItemBackground"
+                      android:clickable="true"
+                      android:focusable="true"
+                      android:gravity="center"
+                      android:text="Messenger"
+                      android:textSize="15sp"
+                      android:textStyle="bold" />
+              </LinearLayout>
+          </LinearLayout>
+          __END_OF_FILE__
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'__END_OF_FILE__'
+          <resources>
+              <string name="app_name">FB Web</string>
+          </resources>
+          __END_OF_FILE__
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/themes.xml <<'__END_OF_FILE__'
+          <resources>
+              <style name="Theme.FbWrapper" parent="Theme.AppCompat.Light.NoActionBar">
+                  <item name="android:statusBarColor">#1877F2</item>
+                  <item name="android:windowBackground">@android:color/white</item>
+              </style>
+          </resources>
+          __END_OF_FILE__
+          cat > build.gradle.kts <<'__END_OF_FILE__'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          __END_OF_FILE__
+          cat > gradle.properties <<'__END_OF_FILE__'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          __END_OF_FILE__
+          mkdir -p gradle/wrapper
+          cat > gradle/wrapper/gradle-wrapper.properties <<'__END_OF_FILE__'
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          __END_OF_FILE__
+          cat > settings.gradle.kts <<'__END_OF_FILE__'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FacebookWrapper"
+          include(":app")
+          __END_OF_FILE__
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FB-Web-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
